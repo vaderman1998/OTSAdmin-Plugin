@@ -60,6 +60,18 @@ public class OtsResponseTest {
         assertFalse(p.hasMore());
     }
 
+    /** plugin_api.get_plugins: {"success":true,"plugins":[get_info()...]}, as the OTS plugin template fills it. */
+    @Test
+    public void thePluginListUsesItsOwnKey() throws Exception {
+        OtsResponse.Page p = OtsResponse.page("{\"success\":true,\"plugins\":["
+                + "{\"name\":\"OTS AISStream Plugin\",\"distro\":\"ots_aisstream_plugin\",\"routes\":[\"/api/plugins/ots_aisstream_plugin/\"]},"
+                + "{\"name\":\"OTS SkyFi Plugin\",\"distro\":\"ots_skyfi_plugin\",\"routes\":[]}]}");
+        assertEquals(2, p.results.size());
+        assertEquals("ots_aisstream_plugin", p.results.get(0).optString("distro"));
+        assertEquals(2, p.total);
+        assertTrue(OtsResponse.page("{\"success\":true,\"plugins\":[]}").isEmpty());
+    }
+
     @Test
     public void anEmptyListIsNotAnError() throws Exception {
         assertTrue(OtsResponse.page("{\"results\":[]}").isEmpty());

@@ -200,7 +200,9 @@ public enum OtsSection {
 
         @Override
         public String[] fields() {
-            return new String[] { "name", "distro", "version", "enabled" };
+            // What a plugin's get_info() returns: the OTS plugin template gives
+            // {name, distro, routes}; version/enabled are not in the list call.
+            return new String[] { "name", "distro" };
         }
 
         @Override

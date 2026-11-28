@@ -81,6 +81,10 @@ public final class OtsResponse {
         }
         JSONObject o = new JSONObject(body);
         collect(o.optJSONArray("results"), rows);
+        // /api/plugins answers {"success":true,"plugins":[...]} - its own key, not
+        // "results" (plugin_api.py). Reading only "results" showed an empty list
+        // on a live server (0.10.1, seen on device).
+        collect(o.optJSONArray("plugins"), rows);
         int total = o.optInt("total", rows.size());
         return new Page(rows,
                 Math.max(1, o.optInt("total_pages", 1)),
