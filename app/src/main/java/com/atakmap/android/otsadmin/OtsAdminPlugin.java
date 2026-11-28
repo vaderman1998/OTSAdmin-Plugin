@@ -282,11 +282,15 @@ public class OtsAdminPlugin implements IPlugin {
             say("Connect to the server first.");
             return;
         }
-        say("Reading server status\u2026");
+        // A message with no button that closes itself when the answer comes:
+        // 0.10.0 showed it with say(), which has an OK button and nothing ever
+        // dismissed it, so it sat behind the status until tapped (seen on device).
+        final AlertDialog busy = busy("Reading server status\u2026");
         run(() -> {
             final OtsClient.Result r =
                     session.client().send(OtsRequest.status());
             ui.post(() -> {
+                dismiss(busy);
                 String failure = r.failure();
                 if (failure != null) {
                     say(failure);
@@ -490,6 +494,30 @@ public class OtsAdminPlugin implements IPlugin {
             sb.append(p);
         }
         return sb.toString();
+    }
+
+    /** A message with no buttons, for while a request runs; close it with {@link #dismiss}. */
+    private AlertDialog busy(String text) {
+        try {
+            AlertDialog d = new AlertDialog.Builder(MapView.getMapView().getContext())
+                    .setMessage(text)
+                    .setCancelable(true)
+                    .create();
+            d.show();
+            return d;
+        } catch (Exception e) {
+            Log.w(TAG, "could not show a dialog", e);
+            return null;
+        }
+    }
+
+    private static void dismiss(AlertDialog d) {
+        try {
+            if (d != null && d.isShowing())
+                d.dismiss();
+        } catch (Exception e) {
+            // the window is already gone (ATAK paused); nothing to close
+        }
     }
 
     private void say(String text) {
