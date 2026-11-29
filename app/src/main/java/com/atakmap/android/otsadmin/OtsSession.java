@@ -42,6 +42,9 @@ public class OtsSession {
     public static final String PREF_URL = "pref_ots_url";
     public static final String PREF_USER = "pref_ots_username";
     public static final String PREF_PASS = "pref_ots_password";
+    /** Saved servers as JSON (see OtsProfiles); the three keys above are the ACTIVE one. */
+    public static final String PREF_PROFILES = "pref_ots_profiles";
+    public static final String PREF_ACTIVE = "pref_ots_active_profile";
 
     /** How a connection attempt ended. */
     public enum State {

@@ -78,6 +78,7 @@ public class OtsAdminPlugin implements IPlugin {
     private Button connectButton;
 
     private OtsSession session;
+    private SharedPreferences prefs;
     private OtsListPane listPane;
     private OtsGroupPane groupPane;
 
@@ -120,9 +121,10 @@ public class OtsAdminPlugin implements IPlugin {
         if (uiService == null)
             return;
         uiService.addToolbarItem(toolbarItem);
-        SharedPreferences prefs = PreferenceManager
+        prefs = PreferenceManager
                 .getDefaultSharedPreferences(
                         MapView.getMapView().getContext());
+        migrateToProfiles();
         session = new OtsSession(prefs);
         listPane = new OtsListPane(pluginContext, uiService, session,
                 this::backFromList);
@@ -163,7 +165,9 @@ public class OtsAdminPlugin implements IPlugin {
             connectButton = root.findViewById(R.id.ots_connect);
             connectButton.setOnClickListener(v -> connect());
             root.findViewById(R.id.ots_settings)
-                    .setOnClickListener(v -> promptServerSettings());
+                    .setOnClickListener(v -> promptServerSettings(false));
+            root.findViewById(R.id.ots_servers)
+                    .setOnClickListener(v -> serversDialog());
             buildSectionList();
             ((TextView) root.findViewById(R.id.ots_version))
                     .setText(versionLine());
@@ -341,7 +345,8 @@ public class OtsAdminPlugin implements IPlugin {
     private void renderSession() {
         if (session == null || statusView == null)
             return;
-        statusView.setText(session.message());
+        OtsProfiles.Profile a = active();
+        statusView.setText((a == null ? "" : a.label() + ": ") + session.message());
         boolean ready = session.isReady();
         statusView.setTextColor(ready ? 0xFF81C784
                 : session.state() == OtsSession.State.CONNECTING
@@ -364,6 +369,8 @@ public class OtsAdminPlugin implements IPlugin {
     private void connect() {
         if (session == null)
             return;
+        // ATAK Settings > Tools edits the same three keys: keep the saved copy current.
+        syncActive();
         statusView.setText("Connecting…");
         statusView.setTextColor(0xFFFFB74D);
         run(() -> {
@@ -389,16 +396,18 @@ public class OtsAdminPlugin implements IPlugin {
      * it to change only the URL, which is how people end up keeping
      * passwords in a text file instead.
      */
-    private void promptServerSettings() {
-        final SharedPreferences prefs = PreferenceManager
-                .getDefaultSharedPreferences(
-                        MapView.getMapView().getContext());
+    private void promptServerSettings(final boolean isNew) {
+        final OtsProfiles.Profile editing = isNew ? null : active();
+        final EditText name = field("Name (e.g. Field ops), optional", false);
+        name.setText(editing == null ? "" : editing.name);
         final EditText url = field("https://tak.example.org", false);
-        url.setText(prefs.getString(OtsSession.PREF_URL, ""));
         final EditText user = field("Username", false);
-        user.setText(prefs.getString(OtsSession.PREF_USER, ""));
         final EditText pass = field("Password", true);
-        pass.setText(prefs.getString(OtsSession.PREF_PASS, ""));
+        if (!isNew) {
+            url.setText(prefs.getString(OtsSession.PREF_URL, ""));
+            user.setText(prefs.getString(OtsSession.PREF_USER, ""));
+            pass.setText(prefs.getString(OtsSession.PREF_PASS, ""));
+        }
 
         TextView note = new TextView(pluginContext);
         note.setText("The same username and password you use on the web UI."
@@ -409,21 +418,198 @@ public class OtsAdminPlugin implements IPlugin {
         note.setPadding(0, 10, 0, 0);
 
         new AlertDialog.Builder(MapView.getMapView().getContext())
-                .setTitle("OpenTAKServer")
-                .setView(column(url, user, pass, note))
+                .setTitle(isNew ? "Add an OpenTAKServer"
+                        : "OpenTAKServer" + (editing == null ? "" : ": " + editing.label()))
+                .setView(column(name, url, user, pass, note))
                 .setPositiveButton("Save and connect", (d, w) -> {
-                    prefs.edit()
-                            .putString(OtsSession.PREF_URL,
-                                    url.getText().toString().trim())
-                            .putString(OtsSession.PREF_USER,
-                                    user.getText().toString().trim())
-                            .putString(OtsSession.PREF_PASS,
-                                    pass.getText().toString())
-                            .apply();
+                    String n = name.getText().toString().trim();
+                    String u = url.getText().toString().trim();
+                    if (u.isEmpty()) {
+                        say("The server needs an address.");
+                        return;
+                    }
+                    // A different name is fine; the same name on two servers would make the list ambiguous.
+                    String label = new OtsProfiles.Profile(null, n, u, "", "").label();
+                    if (OtsProfiles.nameTaken(profiles(), label, editing == null ? "" : editing.id)) {
+                        say("Another saved server is already called \"" + label
+                                + "\". Pick a different name.");
+                        return;
+                    }
+                    if (isNew) {
+                        syncActive();   // keep the server being left exactly as it was
+                        OtsProfiles.Profile p = new OtsProfiles.Profile(null, n, u,
+                                user.getText().toString().trim(), pass.getText().toString());
+                        saveProfiles(OtsProfiles.put(profiles(), p));
+                        loadSlot(p);
+                        Log.i(TAG, "added saved server \"" + p.label() + "\"");
+                    } else {
+                        prefs.edit()
+                                .putString(OtsSession.PREF_URL, u)
+                                .putString(OtsSession.PREF_USER,
+                                        user.getText().toString().trim())
+                                .putString(OtsSession.PREF_PASS,
+                                        pass.getText().toString())
+                                .apply();
+                        OtsProfiles.Profile a = active();
+                        if (a == null) {
+                            // First server ever: it becomes the first saved one.
+                            OtsProfiles.Profile p = slotAsProfile(null, n);
+                            saveProfiles(OtsProfiles.put(profiles(), p));
+                            prefs.edit().putString(OtsSession.PREF_ACTIVE, p.id).apply();
+                        } else {
+                            saveProfiles(OtsProfiles.put(profiles(), slotAsProfile(a.id, n)));
+                        }
+                    }
                     // A changed server makes the old token meaningless.
+                    closeListPanes();
                     session.disconnect();
                     renderSession();
                     connect();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    // ------------------------------------------------------------------
+    // Saved servers
+    //
+    // The three single-server keys (PREF_URL, PREF_USER, PREF_PASS) are the
+    // ACTIVE server: the connect code and ATAK's settings screen read them
+    // unchanged. The saved list holds every server; switching copies the
+    // current slot back into its profile and loads the chosen one.
+    // ------------------------------------------------------------------
+
+    private List<OtsProfiles.Profile> profiles() {
+        return OtsProfiles.decode(prefs.getString(OtsSession.PREF_PROFILES, ""));
+    }
+
+    private void saveProfiles(List<OtsProfiles.Profile> list) {
+        prefs.edit().putString(OtsSession.PREF_PROFILES, OtsProfiles.encode(list)).apply();
+    }
+
+    private OtsProfiles.Profile active() {
+        if (prefs == null)
+            return null;
+        return OtsProfiles.find(profiles(), prefs.getString(OtsSession.PREF_ACTIVE, ""));
+    }
+
+    /** 1.0.0 had one server: it becomes the first saved one, named after its host. */
+    private void migrateToProfiles() {
+        if (!profiles().isEmpty() || prefs.getString(OtsSession.PREF_URL, "").trim().isEmpty())
+            return;
+        OtsProfiles.Profile p = slotAsProfile(null, "");
+        saveProfiles(OtsProfiles.put(new java.util.ArrayList<OtsProfiles.Profile>(), p));
+        prefs.edit().putString(OtsSession.PREF_ACTIVE, p.id).apply();
+        Log.i(TAG, "kept the existing server as saved server \"" + p.label() + "\"");
+    }
+
+    /** The active settings as a profile. */
+    private OtsProfiles.Profile slotAsProfile(String id, String name) {
+        return new OtsProfiles.Profile(id, name, prefs.getString(OtsSession.PREF_URL, ""),
+                prefs.getString(OtsSession.PREF_USER, ""), prefs.getString(OtsSession.PREF_PASS, ""));
+    }
+
+    /** Writes the active settings back into the active saved server. */
+    private void syncActive() {
+        OtsProfiles.Profile a = active();
+        if (a != null)
+            saveProfiles(OtsProfiles.put(profiles(), slotAsProfile(a.id, a.name)));
+    }
+
+    /** Makes {@code p} the active server (settings only; does not connect). */
+    private void loadSlot(OtsProfiles.Profile p) {
+        prefs.edit()
+                .putString(OtsSession.PREF_ACTIVE, p.id)
+                .putString(OtsSession.PREF_URL, p.url)
+                .putString(OtsSession.PREF_USER, p.user)
+                .putString(OtsSession.PREF_PASS, p.password)
+                .apply();
+    }
+
+    /** Saves the current server, signs out, loads {@code p}. */
+    private void switchTo(OtsProfiles.Profile p) {
+        syncActive();
+        closeListPanes();
+        session.disconnect();
+        loadSlot(p);
+        Log.i(TAG, "switched to saved server \"" + p.label() + "\" (" + p.detail() + ")");
+        renderSession();
+    }
+
+    /** List and group pages show the old server's data; close them on any switch. */
+    private void closeListPanes() {
+        if (listPane != null)
+            listPane.hide();
+        if (groupPane != null)
+            groupPane.hide();
+    }
+
+    private void serversDialog() {
+        if (prefs == null)
+            return;
+        final List<OtsProfiles.Profile> list = OtsProfiles.sorted(profiles());
+        final String activeId = prefs.getString(OtsSession.PREF_ACTIVE, "");
+        String[] items = new String[list.size()];
+        for (int i = 0; i < items.length; i++) {
+            OtsProfiles.Profile p = list.get(i);
+            items[i] = (p.id.equals(activeId) ? "✓ " : "    ") + p.label() + "\n      " + p.detail();
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(MapView.getMapView().getContext())
+                .setTitle(list.isEmpty() ? "No saved servers yet" : "Servers");
+        if (!list.isEmpty())
+            b.setItems(items, (d, which) -> serverActions(list.get(which),
+                    list.get(which).id.equals(activeId)));
+        b.setPositiveButton("Add a server", (d, w) -> promptServerSettings(true))
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private void serverActions(final OtsProfiles.Profile p, final boolean isActive) {
+        String[] items = isActive ? new String[] { "Edit", "Delete" }
+                : new String[] { "Switch and connect", "Edit", "Delete" };
+        new AlertDialog.Builder(MapView.getMapView().getContext())
+                .setTitle(p.label())
+                .setItems(items, (d, which) -> {
+                    int action = isActive ? which + 1 : which;
+                    if (action == 0) {
+                        switchTo(p);
+                        connect();
+                    } else if (action == 1) {
+                        if (!isActive)
+                            switchTo(p);
+                        promptServerSettings(false);
+                    } else {
+                        confirmDeleteServer(p, isActive);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void confirmDeleteServer(final OtsProfiles.Profile p, final boolean isActive) {
+        new AlertDialog.Builder(MapView.getMapView().getContext())
+                .setTitle("Forget " + p.label() + "?")
+                .setMessage("Removes the saved address, username and password from this phone."
+                        + " Nothing changes on the server.")
+                .setPositiveButton("Forget", (d, w) -> {
+                    List<OtsProfiles.Profile> rest = OtsProfiles.remove(profiles(), p.id);
+                    saveProfiles(rest);
+                    if (isActive) {
+                        closeListPanes();
+                        session.disconnect();
+                        if (rest.isEmpty()) {
+                            prefs.edit()
+                                    .remove(OtsSession.PREF_ACTIVE)
+                                    .remove(OtsSession.PREF_URL)
+                                    .remove(OtsSession.PREF_USER)
+                                    .remove(OtsSession.PREF_PASS)
+                                    .apply();
+                        } else {
+                            loadSlot(OtsProfiles.sorted(rest).get(0));
+                        }
+                        renderSession();
+                    }
+                    Log.i(TAG, "forgot saved server \"" + p.label() + "\"");
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
